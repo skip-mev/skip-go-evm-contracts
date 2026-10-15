@@ -17,7 +17,7 @@ contract InboundForwarderV2 is InboundForwarder {
     constructor(address u, address t, address o, uint32 d) InboundForwarder(u, t, o, d) {}
 
     function version() external pure override returns (uint256) {
-        return 2;
+        return 4;
     }
 }
 
@@ -63,14 +63,14 @@ contract UpgradeForwarderFactoryTest is Test {
         address beaconBefore = factory.beacon();
         address deployed = factory.createForwarder(sender, destChainId, destReceiver);
         assertEq(deployed, predictedBefore, "predicted == deployed");
-        assertEq(InboundForwarder(payable(deployed)).version(), 1, "pre-upgrade version");
+        assertEq(InboundForwarder(payable(deployed)).version(), 3, "pre-upgrade version");
 
         InboundForwarderV2 v2 = new InboundForwarderV2(address(usdc), transmitter, operator, injectiveDomain);
         factory.upgradeForwarderImplementation(address(v2));
 
         assertEq(factory.beacon(), beaconBefore, "beacon immutable across impl swap");
         assertEq(factory.getForwarderAddress(sender, destChainId, destReceiver), predictedBefore, "existing route addr stable");
-        assertEq(InboundForwarder(payable(deployed)).version(), 2, "deployed instance uses V2 logic");
+        assertEq(InboundForwarder(payable(deployed)).version(), 4, "deployed instance uses V2 logic");
         // route state preserved through the upgrade
         assertEq(InboundForwarder(payable(deployed)).sender(), sender, "route key #1 persists");
         assertEq(InboundForwarder(payable(deployed)).destinationChainId(), destChainId, "route key #2 persists");

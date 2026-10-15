@@ -1,17 +1,49 @@
+# Each entry is <project>:<Contract>; its artifact is <project>/out/<Contract>.sol/<Contract>.json.
+# Writes go through a temp file: a bare `jq ... > abi/X.json` truncates the committed ABI before jq even runs, so an
+# unbuilt project used to leave an empty file behind. An unbuilt project is now skipped, its ABI left untouched, and
+# the target fails so a partial refresh is never mistaken for a full one.
+# Refresh only what you built: `make update-abis PROJECTS=ForwarderFactory` (space-separated for several).
+ABI_ARTIFACTS = \
+	AxelarHandler:AxelarHandler \
+	AxelarHandler:GoFastHandler \
+	CCTPRelayer:CCTPRelayer \
+	CCTPV2Relayer:CCTPV2Relayer \
+	EurekaHandler:EurekaHandler \
+	SwapRouter:SkipGoSwapRouter \
+	ForwarderFactory:InboundForwarder \
+	ForwarderFactory:InboundForwarderFactory \
+	ForwarderFactory:OutboundForwarder \
+	ForwarderFactory:OutboundForwarderFactory \
+	TransitForwarder:TransitExecutor \
+	TransitForwarder:TransitForwarder \
+	TransitForwarder:TransitForwarderFactory
+
 update-abis:
-	jq '.abi' AxelarHandler/out/AxelarHandler.sol/AxelarHandler.json > abi/AxelarHandler.json
-	jq '.abi' AxelarHandler/out/GoFastHandler.sol/GoFastHandler.json > abi/GoFastHandler.json
-	jq '.abi' CCTPRelayer/out/CCTPRelayer.sol/CCTPRelayer.json > abi/CCTPRelayer.json
-	jq '.abi' CCTPV2Relayer/out/CCTPV2Relayer.sol/CCTPV2Relayer.json > abi/CCTPV2Relayer.json
-	jq '.abi' EurekaHandler/out/EurekaHandler.sol/EurekaHandler.json > abi/EurekaHandler.json
-	jq '.abi' SwapRouter/out/SkipGoSwapRouter.sol/SkipGoSwapRouter.json > abi/SkipGoSwapRouter.json
-	jq '.abi' ForwarderFactory/out/InboundForwarder.sol/InboundForwarder.json > abi/InboundForwarder.json
-	jq '.abi' ForwarderFactory/out/InboundForwarderFactory.sol/InboundForwarderFactory.json > abi/InboundForwarderFactory.json
-	jq '.abi' ForwarderFactory/out/OutboundForwarder.sol/OutboundForwarder.json > abi/OutboundForwarder.json
-	jq '.abi' ForwarderFactory/out/OutboundForwarderFactory.sol/OutboundForwarderFactory.json > abi/OutboundForwarderFactory.json
-	jq '.abi' TransitForwarder/out/TransitExecutor.sol/TransitExecutor.json > abi/TransitExecutor.json
-	jq '.abi' TransitForwarder/out/TransitForwarder.sol/TransitForwarder.json > abi/TransitForwarder.json
-	jq '.abi' TransitForwarder/out/TransitForwarderFactory.sol/TransitForwarderFactory.json > abi/TransitForwarderFactory.json
+	@fail=0; matched=0; \
+	for e in $(ABI_ARTIFACTS); do \
+		p=$${e%%:*}; c=$${e#*:}; \
+		if [ -n "$(PROJECTS)" ] && ! echo " $(PROJECTS) " | grep -q " $$p "; then continue; fi; \
+		matched=$$((matched + 1)); \
+		src=$$p/out/$$c.sol/$$c.json; out=abi/$$c.json; \
+		if [ ! -f "$$src" ]; then \
+			echo "  SKIPPED  $$out  ($$src missing - run forge build in $$p)"; fail=1; continue; \
+		fi; \
+		if jq -e '.abi' "$$src" > "$$out.tmp"; then \
+			mv "$$out.tmp" "$$out"; echo "  updated  $$out"; \
+		else \
+			rm -f "$$out.tmp"; echo "  FAILED   $$out  (no .abi in $$src)"; fail=1; \
+		fi; \
+	done; \
+	if [ $$matched -eq 0 ]; then \
+		echo "No ABI entries for PROJECTS='$(PROJECTS)'. Known projects:"; \
+		for e in $(ABI_ARTIFACTS); do echo "$${e%%:*}"; done | sort -u | sed 's/^/  /'; \
+		exit 1; \
+	fi; \
+	if [ $$fail -ne 0 ]; then \
+		echo ""; \
+		echo "Some ABIs were not refreshed (see above); their committed files are untouched."; \
+		exit 1; \
+	fi
 
 # ── TransitForwarder copy integrity ───────────────────────────────────────────────────────────────────────────
 # TransitForwarder/ is a short-lived subproject that deliberately shares no source with ForwarderFactory/, so a

@@ -4,10 +4,10 @@ pragma solidity ^0.8.20;
 import {Initializable} from "openzeppelin-contracts/proxy/utils/Initializable.sol";
 import {IERC20} from "openzeppelin-contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "openzeppelin-contracts/token/ERC20/utils/SafeERC20.sol";
-import {Strings} from "openzeppelin-contracts/utils/Strings.sol";
 
 import {IReceiver} from "./interfaces/IReceiver.sol";
 import {IInboundForwarder} from "./interfaces/IInboundForwarder.sol";
+import {IIBCModule} from "./interfaces/IIBCModule.sol";
 import {CCTPV2Message} from "./libraries/CCTPV2Message.sol";
 
 /**
@@ -16,11 +16,8 @@ import {CCTPV2Message} from "./libraries/CCTPV2Message.sol";
  *         (sender, destinationChainId, destinationReceiver). Receives a CCTP v2 message, which mints USDC to this
  *         address.
  *
- *         ⚠️ INTERIM: the onward IBC leg is not implemented yet. mintAndRoute mints and then only EMITS the
- *         intended transfer — nothing moves the funds, so they stay on this forwarder until refund() sweeps them.
- *         The event exists so the team can observe routing end-to-end while Injective core finishes the ICS20
- *         precompile; once that ships, mintAndRoute calls it and performs the transfer for real. The earlier
- *         off-chain event-hook design is abandoned — nothing consumes this event on-chain.
+ *         mintAndRoute mints and sends the minted amount onward through the Injective IBC precompile in the same
+ *         transaction; a precompile failure reverts the whole call, mint included, so the CCTP nonce stays usable.
  *
  *         Routing model v2: the address commits to the stable final intent; the volatile per-transfer route
  *         (channelId, receiver, memo) rides in attestation-backed hookData and is decoded here (D-2/D-3).
@@ -35,8 +32,8 @@ contract InboundForwarder is IInboundForwarder, Initializable {
     using CCTPV2Message for bytes;
 
     // ── deploy-fixed constants (build-time) ──
-    /// @notice IBC port for the MsgTransfer. Standard ICS-20 port.
-    string public constant PORT = "transfer";
+    /// @notice Injective ICS-20 transfer precompile (chain-fixed address).
+    address public constant IBC_PRECOMPILE = 0x0000000000000000000000000000000000000069;
 
     // ── config (impl immutable, shared by all instances; injected by Deployment) ──
     IERC20 public immutable usdc;
@@ -92,14 +89,12 @@ contract InboundForwarder is IInboundForwarder, Initializable {
     }
 
     function version() external pure virtual returns (uint256) {
-        return 1;
+        return 3;
     }
 
-    /// @notice Mint via CCTP and record the intended IBC transfer.
-    /// @dev ⚠️ INTERIM — this does NOT transfer. The minted USDC stays on this forwarder and the CCTP nonce is spent
-    ///      either way, so a route that is wrong (or a precompile that is still missing) leaves funds parked here
-    ///      rather than reverting; refund() is the only exit until the ICS20 call lands. Emitting is deliberately
-    ///      the last step so the future precompile call slots in ahead of it without reordering anything.
+    /// @notice Mint via CCTP and send the minted amount onward over IBC through the precompile.
+    /// @dev Only the minted delta moves, so a balance left from earlier refunds is untouched. A later ack error or
+    ///      timeout refunds to this forwarder (the packet sender) and is recovered with refund().
     function mintAndRoute(bytes calldata message, bytes calldata attestation) external onlyOperator nonReentrant {
         uint256 minted = _receiveAndValidate(message, attestation);
 
@@ -109,14 +104,13 @@ contract InboundForwarder is IInboundForwarder, Initializable {
         // block.timestamp * 1e9 ≈ 1.78e18 today, well under uint64 max (~1.84e19) until ~year 2554.
         uint64 timeout = uint64((block.timestamp + 1 days) * 1e9);
 
-        // Carries the values the ICS20 precompile call will use, though not its exact argument list:
-        //   ICS20.transfer(sourcePort, sourceChannel, denom, amount, receiver, Height, timeoutTimestamp, memo)
-        // differs in order from index 4 on, drops `sender` (the precompile derives it from the caller — which is
-        // why address(this) is emitted here), and adds `Height timeoutHeight`, for which this timestamp-based
-        // timeout means Height(0, 0). memo is lowercase 0x hex (the IRIS representation, "0x" when empty) — plain
-        // hex, unlike DENOM()'s EIP-55 casing.
-        emit IBCTransferRequested(
-            PORT, channelId, DENOM(), minted, address(this), receiver, Strings.toHexString(memo), timeout
+        // Revert propagates on purpose: it rolls back the mint and keeps the CCTP nonce reusable. The return value
+        // must be decoded — that is what makes a call to a codeless (inactive) precompile revert instead of passing.
+        uint64 sequence = IIBCModule(IBC_PRECOMPILE)
+            .transfer(channelId, receiver, address(usdc), minted, IIBCModule.TimeoutHeight(0, 0), timeout, string(memo));
+
+        emit IBCTransferSent(
+            message._getNonce(), sequence, channelId, receiver, address(usdc), minted, timeout, string(memo)
         );
     }
 
@@ -128,10 +122,9 @@ contract InboundForwarder is IInboundForwarder, Initializable {
         emit Refunded(message._getNonce(), to, minted, RefundKind.MintTime);
     }
 
-    /// @notice Sweep the forwarder's whole USDC balance to refundRecipient. Today that is every mintAndRoute that
-    ///         ever ran, since none of them move funds; once the ICS20 call lands it is instead the recovery path for
-    ///         a downstream IBC failure, whose refund arrives as an ERC20-paired bank coin (G5). Not tied to a CCTP
-    ///         message, hence sourceNonce 0.
+    /// @notice Sweep the forwarder's whole USDC balance to refundRecipient: IBC ack-error/timeout refunds, which
+    ///         arrive as an ERC20-paired bank coin (G5), plus anything parked by pre-precompile mintAndRoute calls.
+    ///         Not tied to a CCTP message, hence sourceNonce 0.
     function refund() external onlyOperator nonReentrant {
         uint256 bal = usdc.balanceOf(address(this));
         if (bal == 0) revert ZeroAmount();
@@ -208,19 +201,6 @@ contract InboundForwarder is IInboundForwarder, Initializable {
 
     function _toBytes32(address a) private pure returns (bytes32) {
         return bytes32(uint256(uint160(a)));
-    }
-
-    /// @notice Injective bank denom of the minted USDC: `erc20:<EIP-55 checksummed usdc address>`.
-    /// @dev Derived from the immutable `usdc`, so it is provably the token whose balance delta became `minted` —
-    ///      never the burn body's source-domain `burnToken`.
-    ///
-    ///      EIP-55 casing is load-bearing: Injective builds this denom as "erc20:" + common.Address.Hex() and the
-    ///      bank module compares byte-for-byte, so a lowercase rendering names an asset that does not exist.
-    ///
-    ///      Rendered per call, not cached in immutables — caching would save ~20k gas but mintAndRoute spends far
-    ///      more hex-encoding the memo, and a fixed-width cache adds an invariant to funds-critical state.
-    function DENOM() public view returns (string memory) {
-        return string.concat("erc20:", Strings.toChecksumHexString(address(usdc)));
     }
 
     /// @notice Reject direct native transfers; this forwarder only handles ERC20/bank USDC.

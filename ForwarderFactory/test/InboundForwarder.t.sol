@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
-import {Test} from "forge-std/Test.sol";
+import {Test, Vm} from "forge-std/Test.sol";
 import {ERC20} from "openzeppelin-contracts/token/ERC20/ERC20.sol";
 import {UpgradeableBeacon} from "openzeppelin-contracts/proxy/beacon/UpgradeableBeacon.sol";
 import {ERC1967Proxy} from "openzeppelin-contracts/proxy/ERC1967/ERC1967Proxy.sol";
@@ -12,6 +12,7 @@ import {InboundForwarderFactory} from "../src/InboundForwarderFactory.sol";
 import {IInboundForwarder} from "../src/interfaces/IInboundForwarder.sol";
 import {IInboundForwarderFactory} from "../src/interfaces/IInboundForwarderFactory.sol";
 import {IReceiver} from "../src/interfaces/IReceiver.sol";
+import {IIBCModule} from "../src/interfaces/IIBCModule.sol";
 
 // ── Mocks ──────────────────────────────────────────────────────────────────
 
@@ -20,6 +21,62 @@ contract MockUSDC is ERC20 {
 
     function mint(address to, uint256 amount) external {
         _mint(to, amount);
+    }
+
+    /// @dev Lets MockIBCPrecompile debit the caller without an allowance, as the real precompile does.
+    function burn(address from, uint256 amount) external {
+        _burn(from, amount);
+    }
+}
+
+/// @dev Etched at 0x…69. Debits the caller, records the last call, and returns an incrementing sequence (first = 1).
+///      `usdc` is immutable so it survives the etch inside the runtime code; everything else lives in 0x…69 storage.
+contract MockIBCPrecompile {
+    MockUSDC public immutable usdc;
+    uint64 public seq;
+    bool public forceRevert;
+
+    string public lastChannel;
+    string public lastReceiver;
+    address public lastToken;
+    uint256 public lastAmount;
+    uint64 public lastRevisionNumber;
+    uint64 public lastRevisionHeight;
+    uint64 public lastTimeout;
+    string public lastMemo;
+    address public lastCaller;
+    uint256 public lastValue;
+
+    constructor(MockUSDC _usdc) {
+        usdc = _usdc;
+    }
+
+    function setForceRevert(bool v) external {
+        forceRevert = v;
+    }
+
+    function transfer(
+        string calldata sourceChannel,
+        string calldata receiver,
+        address token,
+        uint256 amount,
+        IIBCModule.TimeoutHeight calldata timeoutHeight,
+        uint64 timeoutTimestamp,
+        string calldata memo
+    ) external payable returns (uint64) {
+        require(!forceRevert, "precompile: forced");
+        usdc.burn(msg.sender, amount);
+        lastChannel = sourceChannel;
+        lastReceiver = receiver;
+        lastToken = token;
+        lastAmount = amount;
+        lastRevisionNumber = timeoutHeight.revisionNumber;
+        lastRevisionHeight = timeoutHeight.revisionHeight;
+        lastTimeout = timeoutTimestamp;
+        lastMemo = memo;
+        lastCaller = msg.sender;
+        lastValue = msg.value;
+        return ++seq;
     }
 }
 
@@ -78,24 +135,28 @@ contract InboundForwarderTest is Test {
     // deliberately ignored — never used, validated, or stored — so its value never affects routing.
     address constant RELAYER_TAG = address(0xC0FFEE);
 
-    // mirror of IInboundForwarder.IBCTransferRequested, for expectEmit
-    event IBCTransferRequested(
-        string sourcePort,
+    // mirror of IInboundForwarder.IBCTransferSent, for expectEmit
+    event IBCTransferSent(
+        bytes32 indexed sourceNonce,
+        uint64 indexed sequence,
         string sourceChannel,
-        string tokenDenom,
-        uint256 tokenAmount,
-        address sender,
         string receiver,
-        string memo,
-        uint64 timeoutTimestamp
+        address token,
+        uint256 amount,
+        uint64 timeoutTimestamp,
+        string memo
     );
     event Refunded(bytes32 indexed sourceNonce, address indexed to, uint256 amount, IInboundForwarder.RefundKind kind);
 
     InboundForwarder fwd;
+    MockIBCPrecompile ibc;
 
     function setUp() public {
         usdc = new MockUSDC();
         transmitter = new MockTransmitter(usdc);
+        address ibcPrecompile = 0x0000000000000000000000000000000000000069;
+        vm.etch(ibcPrecompile, address(new MockIBCPrecompile(usdc)).code);
+        ibc = MockIBCPrecompile(ibcPrecompile);
         impl = new InboundForwarder(address(usdc), address(transmitter), operator, INJ_DOMAIN);
 
         InboundForwarderFactory factoryImpl = new InboundForwarderFactory();
@@ -186,21 +247,6 @@ contract InboundForwarderTest is Test {
         );
     }
 
-    /// @dev Independent reimplementation of the memo rendering (0x-prefixed lowercase hex). Hand-written on purpose:
-    ///      an oracle calling Strings.toHexString would pass whatever that library did, and the memo has to keep
-    ///      the IRIS representation it arrived in.
-    function _hex(bytes memory data) internal pure returns (string memory) {
-        bytes16 sym = "0123456789abcdef";
-        bytes memory out = new bytes(2 + data.length * 2);
-        out[0] = "0";
-        out[1] = "x";
-        for (uint256 i = 0; i < data.length; i++) {
-            out[2 + i * 2] = sym[uint8(data[i]) >> 4];
-            out[3 + i * 2] = sym[uint8(data[i]) & 0x0f];
-        }
-        return string(out);
-    }
-
     /// @dev Mirror of the on-chain timeout: now + 1 day, in unix nanoseconds.
     function _expectedTimeout() internal view returns (uint64) {
         return uint64((block.timestamp + 1 days) * 1e9);
@@ -263,7 +309,7 @@ contract InboundForwarderTest is Test {
         assertEq(refund, sourceSender); // D-20: default refund = sender
     }
 
-    // ── T1: mintAndRoute happy path + T18 dynamic hookData (channelId/receiver from hookData, memo = hex) ──
+    // ── T1: mintAndRoute happy path + T18 dynamic hookData (channelId/receiver from hookData, memo verbatim) ──
     function test_MintAndRoute_EmitsCanonicalEvent() public {
         uint256 amount = 1_000_000;
         bytes memory memo = bytes("{\"forward\":{\"receiver\":\"dydx1...\"}}");
@@ -272,34 +318,34 @@ contract InboundForwarderTest is Test {
 
         // channelId/receiver are emitted from the DECODED hookData, not from proxy storage.
         vm.expectEmit(true, true, true, true, address(fwd));
-        emit IBCTransferRequested(
-            "transfer", hookChannelId, fwd.DENOM(), amount, address(fwd), hookReceiver, _hex(memo), _expectedTimeout()
+        emit IBCTransferSent(
+            keccak256("n1"), 1, hookChannelId, hookReceiver, address(usdc), amount, _expectedTimeout(), string(memo)
         );
         vm.prank(operator);
         fwd.mintAndRoute(message, "");
 
-        // mintAndRoute does not transfer — the minted USDC stays here until refund() sweeps it
-        assertEq(usdc.balanceOf(address(fwd)), amount);
+        // the minted USDC left through the precompile
+        assertEq(usdc.balanceOf(address(fwd)), 0);
     }
 
-    // ── Funds-critical: decoded channelId/receiver + hex memo + on-chain timeout vs hardcoded literals ──
-    function test_MintAndRoute_HexAndTimeout_KnownVectors() public {
+    // ── Funds-critical: decoded channelId/receiver + verbatim memo + on-chain timeout vs hardcoded literals ──
+    function test_MintAndRoute_MemoAndTimeout_KnownVectors() public {
         vm.warp(1_000_000_000); // fixed now → timeout = (1e9 + 86400) * 1e9 = 1_000_086_400_000_000_000 ns
         uint256 amount = 1_000_000;
-        bytes memory memo = hex"deadbeef"; // raw bytes → memo must be exactly "0xdeadbeef"
+        bytes memory memo = bytes("{\"forward\":{\"port\":\"transfer\"}}"); // passed through verbatim, no hex
         bytes memory hookData = _hook("channel-126", "inj1nexthopxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", memo);
         bytes memory message = _goodMessage(amount, hookData, keccak256("nKV"));
 
         vm.expectEmit(true, true, true, true, address(fwd));
-        emit IBCTransferRequested(
-            "transfer",
+        emit IBCTransferSent(
+            keccak256("nKV"),
+            1,
             "channel-126",
-            fwd.DENOM(),
-            amount,
-            address(fwd),
             "inj1nexthopxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
-            "0xdeadbeef",
-            uint64(1_000_086_400_000_000_000)
+            address(usdc),
+            amount,
+            uint64(1_000_086_400_000_000_000),
+            "{\"forward\":{\"port\":\"transfer\"}}"
         );
         vm.prank(operator);
         fwd.mintAndRoute(message, "");
@@ -338,8 +384,8 @@ contract InboundForwarderTest is Test {
         bytes memory message = _goodMessage(amount, hookData, keccak256("env"));
 
         vm.expectEmit(true, true, true, true, address(fwd));
-        emit IBCTransferRequested(
-            "transfer", "channel-01", fwd.DENOM(), amount, address(fwd), "inj1recv", _hex(memo), _expectedTimeout()
+        emit IBCTransferSent(
+            keccak256("env"), 1, "channel-01", "inj1recv", address(usdc), amount, _expectedTimeout(), string(memo)
         );
         vm.prank(operator);
         fwd.mintAndRoute(message, "");
@@ -354,8 +400,8 @@ contract InboundForwarderTest is Test {
         // relayer #1
         bytes memory msg1 = _goodMessage(amount, _envelope(address(0x1111), inner), keccak256("rly1"));
         vm.expectEmit(true, true, true, true, address(fwd));
-        emit IBCTransferRequested(
-            "transfer", hookChannelId, fwd.DENOM(), amount, address(fwd), hookReceiver, _hex(memo), _expectedTimeout()
+        emit IBCTransferSent(
+            keccak256("rly1"), 1, hookChannelId, hookReceiver, address(usdc), amount, _expectedTimeout(), string(memo)
         );
         vm.prank(operator);
         fwd.mintAndRoute(msg1, "");
@@ -363,35 +409,124 @@ contract InboundForwarderTest is Test {
         // relayer #2 (different address, same inner) → identical routing, unaffected by the tag
         bytes memory msg2 = _goodMessage(amount, _envelope(address(0x2222), inner), keccak256("rly2"));
         vm.expectEmit(true, true, true, true, address(fwd));
-        emit IBCTransferRequested(
-            "transfer", hookChannelId, fwd.DENOM(), amount, address(fwd), hookReceiver, _hex(memo), _expectedTimeout()
+        emit IBCTransferSent(
+            keccak256("rly2"), 2, hookChannelId, hookReceiver, address(usdc), amount, _expectedTimeout(), string(memo)
         );
         vm.prank(operator);
         fwd.mintAndRoute(msg2, "");
     }
 
-    // ── Event shape is load-bearing: it is the argument list the ICS20 precompile call will take ──
+    // ── Event shape is load-bearing: off-chain consumers decode IBCTransferSent ──
     function test_EventSignatureMatchesCanonical() public {
-        bytes32 expected = keccak256("IBCTransferRequested(string,string,string,uint256,address,string,string,uint64)");
-        assertEq(IBCTransferRequested.selector, expected);
+        bytes32 expected = keccak256("IBCTransferSent(bytes32,uint64,string,string,address,uint256,uint64,string)");
+        assertEq(IBCTransferSent.selector, expected);
     }
 
-    // ── DENOM is derived as erc20:<EIP-55 checksummed usdc address> (funds-critical: must match Injective bank) ──
-    function test_DenomDerivation_RealAddresses() public {
-        // Real Injective USDC addresses (Config.sol). The Solidity literals are themselves EIP-55 checksummed,
-        // so the derived denom must reproduce them verbatim — matching the cctp harness `erc20:0x...` bank denom.
-        InboundForwarder mainnetFwd =
-            new InboundForwarder(0xa00C59fF5a080D2b954d0c75e46E22a0c371235a, address(transmitter), operator, INJ_DOMAIN);
-        assertEq(mainnetFwd.DENOM(), "erc20:0xa00C59fF5a080D2b954d0c75e46E22a0c371235a");
+    // ── P-series: IBC precompile call ──
 
-        InboundForwarder testnetFwd =
-            new InboundForwarder(0x0C382e685bbeeFE5d3d9C29e29E341fEE8E84C5d, address(transmitter), operator, INJ_DOMAIN);
-        assertEq(testnetFwd.DENOM(), "erc20:0x0C382e685bbeeFE5d3d9C29e29E341fEE8E84C5d");
+    function test_MintAndRoute_CallsPrecompileWithExactArgs() public {
+        vm.warp(1_000_000_000);
+        uint256 amount = 1_000_000;
+        bytes memory memo = bytes("{\"forward\":{\"receiver\":\"dydx1...\"}}");
+        vm.prank(operator);
+        fwd.mintAndRoute(_goodMessage(amount, _validHook(memo), keccak256("p1")), "");
+
+        assertEq(ibc.lastChannel(), hookChannelId);
+        assertEq(ibc.lastReceiver(), hookReceiver);
+        assertEq(ibc.lastToken(), address(usdc));
+        assertEq(ibc.lastAmount(), amount);
+        assertEq(ibc.lastRevisionNumber(), 0);
+        assertEq(ibc.lastRevisionHeight(), 0);
+        assertEq(ibc.lastTimeout(), uint64(1_000_086_400_000_000_000));
+        assertEq(ibc.lastMemo(), string(memo), "precompile gets the plain memo, not hex");
+        assertEq(ibc.lastCaller(), address(fwd), "packet sender is the proxy");
+        assertEq(ibc.lastValue(), 0);
     }
 
-    // No fuzz companion on purpose: DENOM() renders straight from `usdc`, so a fuzzed comparison against
-    // "erc20:" ++ toChecksumHexString would restate the implementation and could never fail. The hardcoded vectors
-    // above are the real check — this repo does not compute those strings.
+    /// @dev sequence comes from the precompile's return value, so it advances per transfer.
+    function test_MintAndRoute_SequenceFromPrecompile() public {
+        bytes memory memo = bytes("m");
+        vm.expectEmit(true, true, true, true, address(fwd));
+        emit IBCTransferSent(
+            keccak256("p3a"), 1, hookChannelId, hookReceiver, address(usdc), 1_000_000, _expectedTimeout(), string(memo)
+        );
+        vm.prank(operator);
+        fwd.mintAndRoute(_goodMessage(1_000_000, _validHook(memo), keccak256("p3a")), "");
+
+        vm.expectEmit(true, true, true, true, address(fwd));
+        emit IBCTransferSent(
+            keccak256("p3b"), 2, hookChannelId, hookReceiver, address(usdc), 1_000_000, _expectedTimeout(), string(memo)
+        );
+        vm.prank(operator);
+        fwd.mintAndRoute(_goodMessage(1_000_000, _validHook(memo), keccak256("p3b")), "");
+    }
+
+    function test_MintAndRoute_EmitsSingleLog() public {
+        vm.recordLogs();
+        vm.prank(operator);
+        fwd.mintAndRoute(_goodMessage(1_000_000, _validHook(bytes("m")), keccak256("p4")), "");
+
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        uint256 found;
+        bytes32 topic0;
+        for (uint256 i = 0; i < logs.length; i++) {
+            if (logs[i].emitter == address(fwd)) {
+                found++;
+                topic0 = logs[i].topics[0];
+            }
+        }
+        assertEq(found, 1, "forwarder emits exactly one log");
+        assertEq(topic0, IBCTransferSent.selector);
+    }
+
+    /// @dev A precompile failure rolls back the mint, so the same message can still go through mintAndRefund.
+    function test_MintAndRoute_PrecompileRevert_RollsBackMint() public {
+        bytes memory message = _goodMessage(1_000_000, _validHook(bytes("m")), keccak256("p5"));
+        ibc.setForceRevert(true);
+        vm.prank(operator);
+        vm.expectRevert(bytes("precompile: forced"));
+        fwd.mintAndRoute(message, "");
+        assertEq(usdc.balanceOf(address(fwd)), 0);
+
+        vm.prank(operator);
+        fwd.mintAndRefund(message, "");
+        assertEq(usdc.balanceOf(sourceSender), 1_000_000, "nonce was not consumed");
+    }
+
+    /// @dev DE-5: a codeless precompile address must revert, not silently succeed.
+    function test_MintAndRoute_PrecompileMissing_Reverts() public {
+        vm.etch(fwd.IBC_PRECOMPILE(), "");
+        vm.prank(operator);
+        vm.expectRevert();
+        fwd.mintAndRoute(_goodMessage(1_000_000, _validHook(bytes("m")), keccak256("p6")), "");
+    }
+
+    /// @dev Balance parked before the upgrade (or refunded by IBC) stays put on routing and leaves via refund().
+    function test_MintAndRoute_ParkedBalanceRecoveredByRefund() public {
+        usdc.mint(address(fwd), 4_200);
+        vm.prank(operator);
+        fwd.mintAndRoute(_goodMessage(1_000_000, _validHook(bytes("m")), keccak256("p7")), "");
+        assertEq(usdc.balanceOf(address(fwd)), 4_200);
+
+        vm.prank(operator);
+        fwd.refund();
+        assertEq(usdc.balanceOf(sourceSender), 4_200);
+    }
+
+    function test_MintAndRoute_EmptyMemo() public {
+        uint256 amount = 1_000_000;
+        vm.expectEmit(true, true, true, true, address(fwd));
+        emit IBCTransferSent(
+            keccak256("p8"), 1, hookChannelId, hookReceiver, address(usdc), amount, _expectedTimeout(), ""
+        );
+        vm.prank(operator);
+        fwd.mintAndRoute(_goodMessage(amount, _validHook(bytes("")), keccak256("p8")), "");
+        assertEq(ibc.lastMemo(), "");
+    }
+
+    function test_Version() public {
+        assertEq(fwd.version(), 3);
+    }
 
     // ── T2: mintAndRefund (no hookData decode on the refund path) ──
     function test_MintAndRefund() public {
@@ -455,11 +590,14 @@ contract InboundForwarderTest is Test {
         bytes memory message = _goodMessage(amount, _validHook(memo), keccak256("n3"));
 
         vm.expectEmit(true, true, true, true, address(fwd));
-        emit IBCTransferRequested(
-            "transfer", hookChannelId, fwd.DENOM(), amount, address(fwd), hookReceiver, _hex(memo), _expectedTimeout()
+        emit IBCTransferSent(
+            keccak256("n3"), 1, hookChannelId, hookReceiver, address(usdc), amount, _expectedTimeout(), string(memo)
         );
         vm.prank(operator);
         fwd.mintAndRoute(message, "");
+
+        assertEq(ibc.lastAmount(), amount, "only the minted delta is sent");
+        assertEq(usdc.balanceOf(address(fwd)), 777, "residual untouched");
     }
 
     // ── T5/T6/T7: binding rejections (revert in _validateBinding, before hookData decode) ──
@@ -493,7 +631,7 @@ contract InboundForwarderTest is Test {
         );
         vm.prank(operator);
         fwd.mintAndRoute(message, "");
-        assertEq(usdc.balanceOf(address(fwd)), 1_000_000, "routed regardless of source depositor");
+        assertEq(ibc.lastAmount(), 1_000_000, "routed regardless of source depositor");
     }
 
     // timeout is computed on-chain (now + 1 day, ns), never sourced from hookData → the old RejectsZeroTimeout case

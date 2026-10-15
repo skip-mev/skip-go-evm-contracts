@@ -33,7 +33,6 @@ contract DeployInboundFactoryScript is BaseScript {
         require(factory.beaconInitCodeHash() != bytes32(0), "beaconInitCodeHash not cached");
 
         console2.log("InboundForwarder implementation:", address(forwarderImpl));
-        console2.log("InboundForwarder USDC bank denom:", forwarderImpl.DENOM());
         console2.log("InboundForwarderFactory implementation:", address(impl));
         console2.log("InboundForwarderFactory proxy:", address(proxy));
         console2.log("Beacon:", InboundForwarderFactory(address(proxy)).beacon());

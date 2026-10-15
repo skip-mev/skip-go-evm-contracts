@@ -28,8 +28,12 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # ── chain table ─────────────────────────────────────────────────────────────
 # <name> <rpc> <expected chain id> <config suffix>. Only the two Injective EVM chains: BaseScript.sol reverts
 # "Chain not supported." on anything else, so a factory cannot legitimately exist elsewhere.
+# injective-devnet is a SEPARATE network that reuses chain id 1439 (block hashes diverge from the public testnet;
+# it carries the IBC precompile). Its CCTP/USDC addresses match testnet, so it grades against the testnet Config —
+# but a factory deployed on one does not exist on the other.
 CHAINS=(
   "injective-testnet  https://rpc-evm-injective.testnet.cosmoslabs.kr      1439  INJECTIVE_TESTNET"
+  "injective-devnet   https://evm.next.injective.cooking                   1439  INJECTIVE_TESTNET"
   "injective          https://rpc-evm-injective.mainnet.cosmoslabs.kr      1776  INJECTIVE"
 )
 
@@ -153,8 +157,6 @@ FWD_VERSION="$(icall 'version()(uint256)')"
 USDC="$(icall 'usdc()(address)')"
 OPERATOR="$(icall 'operator()(address)')"
 DOMAIN="$(cast call "$IMPL" 'INJECTIVE_DOMAIN()(uint32)' --rpc-url "$RPC" 2>/dev/null || echo "n/a")"
-DENOM="$(cast call "$IMPL" 'DENOM()(string)' --rpc-url "$RPC" 2>/dev/null | tr -d '"' || echo "n/a")"
-PORT="$(cast call "$IMPL" 'PORT()(string)' --rpc-url "$RPC" 2>/dev/null | tr -d '"' || echo "n/a")"
 
 # ── expected wiring, straight from Config.sol ───────────────────────────────
 # Read from the source rather than duplicated here, so this script cannot drift from what the deploy/upgrade
@@ -191,14 +193,6 @@ V_OPERATOR="$(verdict "$OPERATOR" "$EXP_OPERATOR")"
 V_TRANSMITTER="$(verdict "$TRANSMITTER" "$EXP_TRANSMITTER")"
 V_PAYMENT="$(verdict "$PAYMENT" "$EXP_PAYMENT")"
 V_DOMAIN="$(verdict "$DOMAIN" "$EXP_DOMAIN")"
-
-# DENOM is not a second usdc check (the line above covers the value) — it catches a change to the RENDERING,
-# prefix or EIP-55 casing, which comparing raw addresses cannot see.
-V_DENOM="(skipped)"
-if [[ "$DENOM" != "n/a" && "$USDC" != "n/a" ]]; then
-  if [[ "$DENOM" == "erc20:$(cast to-check-sum-address "$USDC")" ]]; then V_DENOM="ok"
-  else V_DENOM="DRIFT (expected erc20:$(cast to-check-sum-address "$USDC"))"; fi
-fi
 
 # ── would a factory upgrade still work? ─────────────────────────────────────
 # beaconInitCodeHash was frozen in storage at deploy time, but a new factory impl builds proxies from ITS OWN
@@ -246,17 +240,14 @@ if [[ $JSON -eq 1 ]]; then
     "operator": "$OPERATOR",
     "transmitter": "$TRANSMITTER",
     "paymentContract": "$PAYMENT",
-    "injectiveDomain": "$DOMAIN",
-    "denom": "$DENOM",
-    "port": "$PORT"
+    "injectiveDomain": "$DOMAIN"
   },
   "configMatch": {
     "usdc": "$V_USDC",
     "operator": "$V_OPERATOR",
     "transmitter": "$V_TRANSMITTER",
     "paymentContract": "$V_PAYMENT",
-    "injectiveDomain": "$V_DOMAIN",
-    "denom": "$V_DENOM"
+    "injectiveDomain": "$V_DOMAIN"
   },
   "beaconInitCodeHashVsLocalBuild": "$BUILD_CHECK"
 }
@@ -285,8 +276,6 @@ else
   if [[ "$KIND" == "InboundForwarder" ]]; then
     printf "   transmitter    = %-42s %s\n" "$TRANSMITTER" "$V_TRANSMITTER"
     printf "   INJECTIVE_DOMAIN = %-40s %s\n" "$DOMAIN" "$V_DOMAIN"
-    printf "   DENOM          = %-42s %s\n" "$DENOM" "$V_DENOM"
-    printf "   PORT           = %s\n" "$PORT"
   else
     printf "   paymentContract= %-42s %s\n" "$PAYMENT" "$V_PAYMENT"
   fi
@@ -305,7 +294,7 @@ esac
 
 # Drift and a stolen beacon are the reasons to run this before touching a live factory, so they must be visible
 # to a caller that only checks the exit status.
-ALL="$V_USDC$V_OPERATOR$V_TRANSMITTER$V_PAYMENT$V_DOMAIN$V_DENOM$B_OWNER_V"
+ALL="$V_USDC$V_OPERATOR$V_TRANSMITTER$V_PAYMENT$V_DOMAIN$B_OWNER_V"
 case "$ALL" in
   *DRIFT*|*MISMATCH*)
     echo >&2
