@@ -28,12 +28,8 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # ── chain table ─────────────────────────────────────────────────────────────
 # <name> <rpc> <expected chain id> <config suffix>. Only the two Injective EVM chains: BaseScript.sol reverts
 # "Chain not supported." on anything else, so a factory cannot legitimately exist elsewhere.
-# injective-devnet is a SEPARATE network that reuses chain id 1439 (block hashes diverge from the public testnet;
-# it carries the IBC precompile). Its CCTP/USDC addresses match testnet, so it grades against the testnet Config —
-# but a factory deployed on one does not exist on the other.
 CHAINS=(
   "injective-testnet  https://rpc-evm-injective.testnet.cosmoslabs.kr      1439  INJECTIVE_TESTNET"
-  "injective-devnet   https://evm.next.injective.cooking                   1439  INJECTIVE_TESTNET"
   "injective          https://rpc-evm-injective.mainnet.cosmoslabs.kr      1776  INJECTIVE"
 )
 

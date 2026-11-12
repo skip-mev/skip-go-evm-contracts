@@ -395,6 +395,15 @@ else
     fi
   fi
 
+  # Hook routes need factory v2 over forwarder v3. Factory v2 on an older beacon refuses hook lookups itself
+  # (ForwarderVersionTooLow), so every other combination is simply "not yet".
+  if [[ "$F_VERSION" =~ ^[0-9]+$ && "$FWD_VERSION" =~ ^[0-9]+$ ]]; then
+    if (( F_VERSION >= 2 && FWD_VERSION >= 3 )); then V_HOOK="enabled (factory v$F_VERSION + forwarder v$FWD_VERSION)"
+    elif (( F_VERSION >= 2 )); then V_HOOK="not yet (factory v$F_VERSION ready; needs forwarder v3)"
+    elif (( FWD_VERSION >= 3 )); then V_HOOK="not yet (forwarder v$FWD_VERSION ready; needs factory v2)"
+    else V_HOOK="not yet (needs forwarder v3 and factory v2)"; fi
+  else V_HOOK="UNREADABLE - version() missing"; fi
+
   VERDICTS="$V_USDC$V_MESSENGER$V_OPERATOR$V_LOCAL_DOMAIN$V_ALLOWED_DOMAIN$B_OWNER_V$X_FROZEN_V$V_SELFLOOP"
 
   if [[ $JSON -eq 1 ]]; then
@@ -439,7 +448,8 @@ else
   },
   "checks": {
     "frozenExecutor": "$X_FROZEN_V",
-    "selfLoop": "$V_SELFLOOP"
+    "selfLoop": "$V_SELFLOOP",
+    "hookRoutes": "$V_HOOK"
   },
   "beaconInitCodeHashVsLocalBuild": "$BUILD_CHECK"
 }
@@ -472,6 +482,7 @@ EOF
     printf "   ALLOWED_DESTINATION_DOMAIN = %-29s %s\n" "$ALLOWED_DOMAIN" "$V_ALLOWED_DOMAIN"
     echo "----------------------------------------------------------"
     printf "   LOCAL_DOMAIN != ALLOWED_DESTINATION      : %s\n" "$V_SELFLOOP"
+    printf "   hook routes (factory v2 + forwarder v3)  : %s\n" "$V_HOOK"
     echo "----------------------------------------------------------"
     echo " upgrade safety"
     printf "   beaconInitCodeHash vs local build: %s\n" "$BUILD_CHECK"
@@ -486,9 +497,18 @@ EOF
   esac
 fi
 
+HOOK_FAIL=0
+case "${V_HOOK:-}" in
+  UNREADABLE*)
+    echo >&2
+    echo "error: could not read version() on the factory or its forwarder impl - hook-route status is unknown." >&2
+    HOOK_FAIL=1 ;;
+esac
+
 case "$VERDICTS" in
   *DRIFT*|*MISMATCH*|*ABSENT*|*UNREADABLE*|*"NOT A PROXY"*)
     echo >&2
     echo "error: the live wiring does not match Config.sol for $CHAIN - see the marked lines above." >&2
     exit 1 ;;
 esac
+exit "$HOOK_FAIL"

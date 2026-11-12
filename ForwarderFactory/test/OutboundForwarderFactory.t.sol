@@ -151,7 +151,7 @@ contract OutboundForwarderV2 is OutboundForwarder {
     constructor(address u, address p, address o) OutboundForwarder(u, p, o) {}
 
     function version() external pure override returns (uint256) {
-        return 2;
+        return 3;
     }
 }
 
@@ -375,9 +375,10 @@ contract OutboundForwarderFactoryTest is Test {
     // TC-15: existing instance uses V2 logic after upgrade + state preserved
     function test_TC15_DeployedOutboundForwarderUsesNewLogicAfterUpgrade() public {
         address addr = factory.createForwarder(sender, destDomain, mintRecipient);
+        assertEq(OutboundForwarder(payable(addr)).version(), 2, "pre-upgrade version");
         OutboundForwarderV2 v2 = new OutboundForwarderV2(address(usdc), address(relayer), operator);
         factory.upgradeForwarderImplementation(address(v2));
-        assertEq(OutboundForwarderV2(payable(addr)).version(), 2, "uses upgraded logic");
+        assertEq(OutboundForwarderV2(payable(addr)).version(), 3, "uses upgraded logic");
         assertEq(OutboundForwarderV2(payable(addr)).sender(), sender, "state persists");
     }
 
@@ -566,6 +567,11 @@ contract OutboundForwarderFactoryTest is Test {
         f.recoverERC20(address(usdc));
         assertEq(usdc.balanceOf(sender), 777e6);
         assertEq(usdc.balanceOf(address(f)), 0);
+
+        // zero balance reverts ZeroAmount, matching recoverERC20(token, 0) and InboundForwarder.refund()
+        vm.prank(operator);
+        vm.expectRevert(IOutboundForwarder.ZeroAmount.selector);
+        f.recoverERC20(address(usdc));
     }
 
     // TC-20b: recoverERC20(token, amount) — partial recovery

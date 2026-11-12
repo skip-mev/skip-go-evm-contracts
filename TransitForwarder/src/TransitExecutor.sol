@@ -95,8 +95,10 @@ contract TransitExecutor is ITransitExecutor, Initializable, UUPSUpgradeable, Ow
     /// @dev v2: `feeAmount` was removed from executeTransit — this route takes no relayer fee. Must be upgraded
     ///      together with the forwarder beacon: the two share TransitBurnParams and the transferMinted ABI, so a
     ///      v1 executor cannot drive a v2 forwarder or vice versa.
+    /// @dev v3: executeTransitWithHook / executeRefundWithHook added. Additive — a v3 executor still drives a v2
+    ///      forwarder's legacy path, so the pair is only mismatched for the hook entry points.
     function version() external pure virtual returns (uint256) {
-        return 2;
+        return 3;
     }
 
     /// @notice Point the executor at the factory it creates missing forwarders with.
@@ -146,6 +148,43 @@ contract TransitExecutor is ITransitExecutor, Initializable, UUPSUpgradeable, Ow
         ITransitForwarder(forwarder).refundMinted(message, minted);
     }
 
+    /// @notice Hook-route executeTransit. keccak256(hookData) is part of the route key.
+    function executeTransitWithHook(
+        bytes calldata message,
+        bytes calldata attestation,
+        address routeSender,
+        uint32 routeDestinationDomain,
+        bytes32 routeMintRecipient,
+        bytes calldata hookData,
+        uint256 maxFee,
+        uint32 minFinalityThreshold
+    ) external onlyOperator nonReentrant {
+        TransitBurnParams.check(minFinalityThreshold);
+        address forwarder = _ensureForwarderWithHook(
+            message, routeSender, routeDestinationDomain, routeMintRecipient, keccak256(hookData)
+        );
+        uint256 minted = _receiveAndMeasure(message, attestation, forwarder);
+
+        ITransitForwarder(forwarder).transferMintedWithHook(message, minted, maxFee, minFinalityThreshold, hookData);
+    }
+
+    /// @notice Hook-route executeRefund. Only the hash is needed to resolve (or create) the forwarder.
+    function executeRefundWithHook(
+        bytes calldata message,
+        bytes calldata attestation,
+        address routeSender,
+        uint32 routeDestinationDomain,
+        bytes32 routeMintRecipient,
+        bytes32 hookDataHash
+    ) external onlyOperator nonReentrant {
+        address forwarder = _ensureForwarderWithHook(
+            message, routeSender, routeDestinationDomain, routeMintRecipient, hookDataHash
+        );
+        uint256 minted = _receiveAndMeasure(message, attestation, forwarder);
+
+        ITransitForwarder(forwarder).refundMinted(message, minted);
+    }
+
     // ── internal ──
 
     /// @dev Derived from the message alone, so an executor with no factory still serves already-deployed routes.
@@ -181,6 +220,30 @@ contract TransitExecutor is ITransitExecutor, Initializable, UUPSUpgradeable, Ow
 
             // Post-condition of CREATION, not redundant: a void external call skips the extcodesize check, so
             // code-less here would let the next call "succeed" while the mint sits at an address nobody controls.
+            if (forwarder.code.length == 0) revert NotContract();
+        }
+    }
+
+    /// @dev _ensureForwarder over the hook salt. Same RouteMismatch equality; once the forwarder exists, a wrong
+    ///      hookData is caught by its own HookDataMismatch instead.
+    function _ensureForwarderWithHook(
+        bytes calldata message,
+        address routeSender,
+        uint32 routeDomain,
+        bytes32 routeRecipient,
+        bytes32 hookDataHash
+    ) internal returns (address forwarder) {
+        forwarder = _forwarderOf(message);
+
+        if (forwarder.code.length == 0) {
+            address f = factory;
+            if (f == address(0)) revert FactoryNotSet();
+            ITransitForwarderFactory tf = ITransitForwarderFactory(f);
+            if (tf.getForwarderAddressWithHook(routeSender, routeDomain, routeRecipient, hookDataHash) != forwarder) {
+                revert RouteMismatch();
+            }
+            tf.createForwarderWithHook(routeSender, routeDomain, routeRecipient, hookDataHash);
+
             if (forwarder.code.length == 0) revert NotContract();
         }
     }

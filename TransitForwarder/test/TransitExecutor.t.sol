@@ -121,14 +121,14 @@ contract MockTransitForwarder {
 }
 
 /// @dev Bumped `version()` used to prove a UUPS upgrade actually swapped logic. Mirrors the factory suite's
-///      TransitForwarderFactoryV2. The constructor re-declares the immutables because they live in the impl, which
+///      TransitForwarderFactoryV3. The constructor re-declares the immutables because they live in the impl, which
 ///      is precisely what an upgrade replaces.
-contract TransitExecutorV3 is TransitExecutor {
+contract TransitExecutorV4 is TransitExecutor {
     constructor(address u, address t, address o) TransitExecutor(u, t, o) {}
 
-    /// @dev 3, not 2: the real TransitExecutor is at 2 since the fee removal, and this must stay ahead of it.
+    /// @dev 4, not 3: the real TransitExecutor is at 3 since hook routes, and this must stay ahead of it.
     function version() external pure override returns (uint256) {
-        return 3;
+        return 4;
     }
 }
 
@@ -578,14 +578,14 @@ contract TransitExecutorTest is Test {
 
         address addressBefore = address(executor);
         address implBefore = address(uint160(uint256(vm.load(addressBefore, ERC1967Utils.IMPLEMENTATION_SLOT))));
-        assertEq(executor.version(), 2, "baseline");
+        assertEq(executor.version(), 3, "baseline");
 
-        TransitExecutorV3 newImpl = new TransitExecutorV3(address(usdc), address(transmitter), operator);
+        TransitExecutorV4 newImpl = new TransitExecutorV4(address(usdc), address(transmitter), operator);
         vm.prank(owner);
         executor.upgradeToAndCall(address(newImpl), "");
 
         assertEq(address(executor), addressBefore, "THE address must never change - forwarders bind to it");
-        assertEq(executor.version(), 3, "executor logic swapped");
+        assertEq(executor.version(), 4, "executor logic swapped");
         assertTrue(
             address(uint160(uint256(vm.load(addressBefore, ERC1967Utils.IMPLEMENTATION_SLOT)))) != implBefore,
             "implementation slot must actually point somewhere new"
@@ -611,7 +611,7 @@ contract TransitExecutorTest is Test {
         address attacker = address(0xBAD);
         // Deploy before any prank: a CREATE consumes the pending prank, which would leave the upgrade call coming
         // from the owner and passing.
-        address newImpl = address(new TransitExecutorV3(address(usdc), address(transmitter), operator));
+        address newImpl = address(new TransitExecutorV4(address(usdc), address(transmitter), operator));
 
         vm.prank(attacker);
         vm.expectRevert(abi.encodeWithSelector(OwnableUpgradeable.OwnableUnauthorizedAccount.selector, attacker));
@@ -630,6 +630,6 @@ contract TransitExecutorTest is Test {
         // The owner succeeds.
         vm.prank(owner);
         executor.upgradeToAndCall(newImpl, "");
-        assertEq(executor.version(), 3);
+        assertEq(executor.version(), 4);
     }
 }

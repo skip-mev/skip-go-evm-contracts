@@ -42,6 +42,12 @@ interface ITransitForwarder {
     error ZeroAmount(); // recoverERC20(token, 0)
     error EmptyDestinationCaller(); // an unrestricted next hop is the griefing path this design closes
     error AmountMismatch(); // `minted` != the amount the attested message says was burned
+    // Hook route (v3). The factory re-raises ZeroHookDataHash and EmptyHookData, like UnsupportedDestination.
+    error ZeroHookDataHash(); // a hook route must commit to a non-zero keccak256(hookData)
+    error EmptyHookData(); // hash of "" — Circle rejects empty hookData, so the route could never transit
+    error HookDataMismatch(); // keccak256(hookData) != the hash engraved at creation
+    error HookRequired(); // legacy transferMinted on a hook forwarder — would burn without the committed hookData
+    error NotHookForwarder(); // transferMintedWithHook on a legacy forwarder
 
     // ── Events ──
     /// @notice One completed transit: mint (sourceNonce) → re-burn of the whole amount.
@@ -58,6 +64,11 @@ interface ITransitForwarder {
         uint256 maxFee,
         uint32 minFinalityThreshold,
         bytes32 destinationCaller
+    );
+
+    /// @notice Hook-route counterpart of TransitCompleted. destinationCaller is omitted: it is always mintRecipient.
+    event TransitCompletedWithHook(
+        bytes32 indexed sourceNonce, uint256 minted, uint256 maxFee, uint32 minFinalityThreshold, bytes32 hookDataHash
     );
 
     /// @notice refundMinted: minted and immediately returned to `sender`, never re-burned. Only one refund
@@ -82,6 +93,17 @@ interface ITransitForwarder {
         bytes32 destinationCaller
     ) external;
 
+    /// @notice Hook-route transit: re-burns ALL of `minted` with `hookData`, which must hash to `hookDataHash`.
+    /// @dev No destinationCaller argument — the onward burn pins it to mintRecipient (the InboundForwarder, which
+    ///      calls receiveMessage itself). Any other value could never be minted.
+    function transferMintedWithHook(
+        bytes calldata message,
+        uint256 minted,
+        uint256 maxFee,
+        uint32 minFinalityThreshold,
+        bytes calldata hookData
+    ) external;
+
     /// @notice Hand the just-minted funds back to `sender` instead of burning them onward.
     function refundMinted(bytes calldata message, uint256 minted) external;
 
@@ -93,7 +115,11 @@ interface ITransitForwarder {
     function sender() external view returns (address);
     function destinationDomain() external view returns (uint32);
     function mintRecipient() external view returns (bytes32);
+    /// @notice keccak256 of the hookData this route committed to; 0 for a legacy (hookless) route.
+    function hookDataHash() external view returns (bytes32);
     function executor() external view returns (address);
+    /// @dev (sender, destinationDomain, mintRecipient) only. A hook forwarder's address also commits to
+    ///      hookDataHash(), so re-deriving it needs getForwarderAddressWithHook(getRoute()..., hookDataHash()).
     function getRoute() external view returns (address, uint32, bytes32);
     function version() external view returns (uint256);
 }

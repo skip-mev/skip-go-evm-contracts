@@ -94,6 +94,30 @@ interface ITransitExecutor {
         bytes32 routeMintRecipient
     ) external;
 
+    /// @notice Hook-route executeTransit: the forwarder re-burns with `hookData` via depositForBurnWithHook.
+    /// @dev The route arguments plus keccak256(hookData) must resolve to the forwarder the message names. No
+    ///      destinationCaller argument — the forwarder pins it to routeMintRecipient.
+    function executeTransitWithHook(
+        bytes calldata message,
+        bytes calldata attestation,
+        address routeSender,
+        uint32 routeDestinationDomain,
+        bytes32 routeMintRecipient,
+        bytes calldata hookData,
+        uint256 maxFee,
+        uint32 minFinalityThreshold
+    ) external;
+
+    /// @notice Hook-route executeRefund. Takes the hash, not the hookData: nothing is burned onward.
+    function executeRefundWithHook(
+        bytes calldata message,
+        bytes calldata attestation,
+        address routeSender,
+        uint32 routeDestinationDomain,
+        bytes32 routeMintRecipient,
+        bytes32 hookDataHash
+    ) external;
+
     // ── State-changing (owner-only) ──
 
     /// @notice Point the executor at the factory it creates missing forwarders with. Also settable at initialize,

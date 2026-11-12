@@ -229,6 +229,11 @@ abstract contract BaseScript is Script {
     /// @dev Call BEFORE startBroadcast: a failure here must cost nothing and leave no on-chain trace.
     ///      Add a `_diff` line here whenever TransitForwarder gains an immutable — nothing else will notice.
     function _assertTransitImmutablesMatch(address liveImpl) internal {
+        _assertTransitImmutablesMatch(liveImpl, _executorProxy());
+    }
+
+    /// @dev Same guard with the executor proxy passed in, for scripts that take it as an argument.
+    function _assertTransitImmutablesMatch(address liveImpl, address exec) internal {
         // Sanity check, not a discriminator (see the contract-level note). A codeless address would report success
         // with empty returndata, hence the length check.
         require(liveImpl.code.length != 0, "no code at TransitForwarder impl");
@@ -239,8 +244,8 @@ abstract contract BaseScript is Script {
         _diff("usdc", address(live.usdc()), usdc);
         _diffMessenger(liveImpl);
         _diff("operator", live.operator(), operator);
-        // The only field compared against an env var rather than a Config constant — see _executorProxy.
-        _diff("executor", live.executor(), _executorProxy());
+        // The only field not compared against a Config constant — see _executorProxy.
+        _diff("executor", live.executor(), exec);
         _diff("LOCAL_DOMAIN", live.LOCAL_DOMAIN(), localDomain);
         _diff("ALLOWED_DESTINATION_DOMAIN", live.ALLOWED_DESTINATION_DOMAIN(), INJECTIVE_CCTP_DOMAIN);
         _settleDrift();
