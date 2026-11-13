@@ -46,13 +46,16 @@ abstract contract BaseScript is Script {
     /// @dev Both exist on EVERY supported chain, mainnet and testnet alike, and `operator` is the only value that
     ///      differs between them — see the OPERATOR section in Config.
     bool public immutable isDev;
+    /// @notice DEPLOY_ENV=local: a dev-class testnet deployment bound to OPERATOR_LOCAL.
+    bool public immutable isLocal;
 
     constructor() {
         // Environment first, and it is REQUIRED: it decides the operator key, and nothing else in the resolved
         // config would look wrong if it were guessed — every other value is chain-derived, so PROD and DEV on the
         // same chain resolve identically apart from this one field.
         isDev = _isDevEnv();
-        operator = isDev ? OPERATOR_DEV : OPERATOR_PROD;
+        isLocal = _isLocalEnv();
+        operator = isLocal ? OPERATOR_LOCAL : (isDev ? OPERATOR_DEV : OPERATOR_PROD);
 
         if (block.chainid == CHAIN_AVALANCHE) {
             usdc = USDC_AVALANCHE;
@@ -82,6 +85,10 @@ abstract contract BaseScript is Script {
         // destination could never produce a usable transfer, and TransitForwarder's constructor would revert
         // SelfLoop at deploy time anyway. Failing in the constructor names the cause instead.
         require(localDomain != INJECTIVE_CCTP_DOMAIN, "localDomain == INJECTIVE_CCTP_DOMAIN (SelfLoop)");
+        require(
+            !isLocal || block.chainid == CHAIN_AVALANCHE_TESTNET || block.chainid == CHAIN_POLYGON_TESTNET,
+            "DEPLOY_ENV=local is testnet-only"
+        );
     }
 
     /// @dev Which of the two deployments on this chain to target. REQUIRED — there is deliberately no default:
@@ -96,12 +103,17 @@ abstract contract BaseScript is Script {
         return _parseEnv(vm.envOr("DEPLOY_ENV", string("")));
     }
 
+    /// @dev Same constructor-safety rule as _isDevEnv.
+    function _isLocalEnv() internal view virtual returns (bool) {
+        return keccak256(bytes(vm.envOr("DEPLOY_ENV", string("")))) == keccak256(bytes("local"));
+    }
+
     /// @dev Split out and `pure` so the accept/reject rules are testable without touching the process environment.
     function _parseEnv(string memory env) internal pure returns (bool dev) {
         bytes32 h = keccak256(bytes(env));
-        if (h == keccak256(bytes("dev"))) return true;
+        if (h == keccak256(bytes("dev")) || h == keccak256(bytes("local"))) return true;
         if (h == keccak256(bytes("prod"))) return false;
-        revert("DEPLOY_ENV is required and must be 'prod' or 'dev' - it selects the operator key");
+        revert("DEPLOY_ENV is required and must be 'prod', 'dev' or 'local' - it selects the operator key");
     }
 
     /// @dev The TransitExecutor PROXY. Not a Config constant: the address is only known after deployment, and

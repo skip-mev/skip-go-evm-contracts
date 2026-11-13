@@ -70,4 +70,6 @@ uint32 constant INJECTIVE_CCTP_DOMAIN = 29;
 //
 // Kept in step with TransitForwarder/script/Config.sol, which models the same axis with the same two keys.
 address constant OPERATOR_PROD = 0xfc05aD74C6FE2e7046E091D6Ad4F660D2A159762;
-address constant OPERATOR_DEV = 0xd706c3F4aD08F695ddC8a301a6a63B263a0A3Ac3;
+address constant OPERATOR_DEV = 0xb658883895f832043AB47737506637CC458506F7;
+// LOCAL: testnet-only deployment for local relayer development (DEPLOY_ENV=local). Never on mainnet.
+address constant OPERATOR_LOCAL = 0xd706c3F4aD08F695ddC8a301a6a63B263a0A3Ac3;
