@@ -172,10 +172,10 @@ uint32 constant POLYGON_CCTP_DOMAIN = 7;
 //    the `executor` check, which is the one guarding an unrecoverable cross-chain misbinding
 //    (see BaseScript._settleDrift). The axis exists so the drift guard only ever fires on a real problem.
 //
-// DEV rotated to 0xb658 on 2026-11-12 (relayer new-env-migration). A DEV deployment still answering the old key is
-// mid-rotation — confirm each chain with inspect.sh after its upgrade.
-address constant OPERATOR_PROD = 0xfc05aD74C6FE2e7046E091D6Ad4F660D2A159762;
-address constant OPERATOR_DEV = 0xb658883895f832043AB47737506637CC458506F7;
+// DEV rotated to 0xFfBD on 2026-11-17, PROD to 0x9655 on 2026-11-23. A deployment still answering the old key
+// (DEV 0xb658, PROD 0xfc05) is mid-rotation — confirm each chain with inspect.sh after its upgrade.
+address constant OPERATOR_PROD = 0x965540fd2232b7798A795BFF93833B2a5fEed2E5;
+address constant OPERATOR_DEV = 0xFfBDb309a78f646BdCb108aF35261BA802257557;
 // LOCAL: testnet-only deployment for local relayer development (DEPLOY_ENV=local). Never on mainnet.
 address constant OPERATOR_LOCAL = 0xd706c3F4aD08F695ddC8a301a6a63B263a0A3Ac3;
 
