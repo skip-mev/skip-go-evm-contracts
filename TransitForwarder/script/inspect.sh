@@ -64,13 +64,14 @@ CHAIN=""; RPC_OVERRIDE=""; JSON=0; ENVIRONMENT=""
 
 usage() {
   cat <<EOF
-Usage: script/inspect.sh <address> --chain <name> --env <prod|dev> [--rpc-url <url>] [--json]
+Usage: script/inspect.sh <address> --chain <name> --env <prod|dev|local> [--rpc-url <url>] [--json]
 
   <address>        a TransitExecutor proxy or a TransitForwarderFactory proxy. The kind is detected, and the
                    report covers that contract only. Falls back to \$TRANSIT_FORWARDER_FACTORY_PROXY, then
                    \$TRANSIT_EXECUTOR_PROXY.
   --chain          one of the names below
   --env            REQUIRED. prod or dev — EVERY chain hosts both, and they differ only in \`operator\`.
+                   local — testnet-only deployment bound to OPERATOR_LOCAL (the local relayer key).
                    No default: the two resolve identically apart from that one key, so a guess would grade the
                    wrong deployment while every other field still looked correct.
   --rpc-url        use this RPC instead of the table's (still checked against the chain id)
@@ -96,12 +97,12 @@ done
 [[ -n "$TARGET" ]] || { echo "error: an executor or factory proxy address is required" >&2; usage >&2; exit 1; }
 [[ -n "$CHAIN"  ]] || { echo "error: --chain is required" >&2; usage >&2; exit 1; }
 [[ -n "$ENVIRONMENT" ]] || {
-  echo "error: --env is required (prod | dev)" >&2
+  echo "error: --env is required (prod | dev | local)" >&2
   echo "       Every chain hosts BOTH deployments and they differ only in 'operator', so there is no safe" >&2
   echo "       default — guessing would grade the wrong one while every other field still looked correct." >&2
   usage >&2; exit 1; }
-[[ "$ENVIRONMENT" == "prod" || "$ENVIRONMENT" == "dev" ]] || {
-  echo "error: --env must be 'prod' or 'dev' (got '$ENVIRONMENT')" >&2; exit 1; }
+[[ "$ENVIRONMENT" == "prod" || "$ENVIRONMENT" == "dev" || "$ENVIRONMENT" == "local" ]] || {
+  echo "error: --env must be 'prod', 'dev' or 'local' (got '$ENVIRONMENT')" >&2; exit 1; }
 
 RPC=""; WANT_ID=""; SUFFIX=""
 for e in "${CHAINS[@]}"; do
@@ -110,6 +111,9 @@ for e in "${CHAINS[@]}"; do
 done
 [[ -n "$RPC" ]] || { echo "error: unknown chain '$CHAIN'" >&2; usage >&2; exit 1; }
 [[ -n "$RPC_OVERRIDE" ]] && RPC="$RPC_OVERRIDE"
+# Mirrors BaseScript: DEPLOY_ENV=local cannot exist on mainnet.
+[[ "$ENVIRONMENT" != "local" || "$SUFFIX" == *_TESTNET ]] || {
+  echo "error: --env local is testnet-only (got --chain $CHAIN)" >&2; exit 1; }
 
 TARGET="$(cast to-check-sum-address "$TARGET")" || { echo "error: '$TARGET' is not an address" >&2; exit 1; }
 
@@ -395,6 +399,15 @@ else
     fi
   fi
 
+  # Hook routes need factory v2 over forwarder v3. Factory v2 on an older beacon refuses hook lookups itself
+  # (ForwarderVersionTooLow), so every other combination is simply "not yet".
+  if [[ "$F_VERSION" =~ ^[0-9]+$ && "$FWD_VERSION" =~ ^[0-9]+$ ]]; then
+    if (( F_VERSION >= 2 && FWD_VERSION >= 3 )); then V_HOOK="enabled (factory v$F_VERSION + forwarder v$FWD_VERSION)"
+    elif (( F_VERSION >= 2 )); then V_HOOK="not yet (factory v$F_VERSION ready; needs forwarder v3)"
+    elif (( FWD_VERSION >= 3 )); then V_HOOK="not yet (forwarder v$FWD_VERSION ready; needs factory v2)"
+    else V_HOOK="not yet (needs forwarder v3 and factory v2)"; fi
+  else V_HOOK="UNREADABLE - version() missing"; fi
+
   VERDICTS="$V_USDC$V_MESSENGER$V_OPERATOR$V_LOCAL_DOMAIN$V_ALLOWED_DOMAIN$B_OWNER_V$X_FROZEN_V$V_SELFLOOP"
 
   if [[ $JSON -eq 1 ]]; then
@@ -439,7 +452,8 @@ else
   },
   "checks": {
     "frozenExecutor": "$X_FROZEN_V",
-    "selfLoop": "$V_SELFLOOP"
+    "selfLoop": "$V_SELFLOOP",
+    "hookRoutes": "$V_HOOK"
   },
   "beaconInitCodeHashVsLocalBuild": "$BUILD_CHECK"
 }
@@ -472,6 +486,7 @@ EOF
     printf "   ALLOWED_DESTINATION_DOMAIN = %-29s %s\n" "$ALLOWED_DOMAIN" "$V_ALLOWED_DOMAIN"
     echo "----------------------------------------------------------"
     printf "   LOCAL_DOMAIN != ALLOWED_DESTINATION      : %s\n" "$V_SELFLOOP"
+    printf "   hook routes (factory v2 + forwarder v3)  : %s\n" "$V_HOOK"
     echo "----------------------------------------------------------"
     echo " upgrade safety"
     printf "   beaconInitCodeHash vs local build: %s\n" "$BUILD_CHECK"
@@ -486,9 +501,18 @@ EOF
   esac
 fi
 
+HOOK_FAIL=0
+case "${V_HOOK:-}" in
+  UNREADABLE*)
+    echo >&2
+    echo "error: could not read version() on the factory or its forwarder impl - hook-route status is unknown." >&2
+    HOOK_FAIL=1 ;;
+esac
+
 case "$VERDICTS" in
   *DRIFT*|*MISMATCH*|*ABSENT*|*UNREADABLE*|*"NOT A PROXY"*)
     echo >&2
     echo "error: the live wiring does not match Config.sol for $CHAIN - see the marked lines above." >&2
     exit 1 ;;
 esac
+exit "$HOOK_FAIL"

@@ -46,13 +46,16 @@ abstract contract BaseScript is Script {
     /// @dev Both exist on EVERY supported chain, mainnet and testnet alike, and `operator` is the only value that
     ///      differs between them — see the OPERATOR section in Config.
     bool public immutable isDev;
+    /// @notice DEPLOY_ENV=local: a dev-class testnet deployment bound to OPERATOR_LOCAL.
+    bool public immutable isLocal;
 
     constructor() {
         // Environment first, and it is REQUIRED: it decides the operator key, and nothing else in the resolved
         // config would look wrong if it were guessed — every other value is chain-derived, so PROD and DEV on the
         // same chain resolve identically apart from this one field.
         isDev = _isDevEnv();
-        operator = isDev ? OPERATOR_DEV : OPERATOR_PROD;
+        isLocal = _isLocalEnv();
+        operator = isLocal ? OPERATOR_LOCAL : (isDev ? OPERATOR_DEV : OPERATOR_PROD);
 
         if (block.chainid == CHAIN_AVALANCHE) {
             usdc = USDC_AVALANCHE;
@@ -82,6 +85,10 @@ abstract contract BaseScript is Script {
         // destination could never produce a usable transfer, and TransitForwarder's constructor would revert
         // SelfLoop at deploy time anyway. Failing in the constructor names the cause instead.
         require(localDomain != INJECTIVE_CCTP_DOMAIN, "localDomain == INJECTIVE_CCTP_DOMAIN (SelfLoop)");
+        require(
+            !isLocal || block.chainid == CHAIN_AVALANCHE_TESTNET || block.chainid == CHAIN_POLYGON_TESTNET,
+            "DEPLOY_ENV=local is testnet-only"
+        );
     }
 
     /// @dev Which of the two deployments on this chain to target. REQUIRED — there is deliberately no default:
@@ -96,12 +103,17 @@ abstract contract BaseScript is Script {
         return _parseEnv(vm.envOr("DEPLOY_ENV", string("")));
     }
 
+    /// @dev Same constructor-safety rule as _isDevEnv.
+    function _isLocalEnv() internal view virtual returns (bool) {
+        return keccak256(bytes(vm.envOr("DEPLOY_ENV", string("")))) == keccak256(bytes("local"));
+    }
+
     /// @dev Split out and `pure` so the accept/reject rules are testable without touching the process environment.
     function _parseEnv(string memory env) internal pure returns (bool dev) {
         bytes32 h = keccak256(bytes(env));
-        if (h == keccak256(bytes("dev"))) return true;
+        if (h == keccak256(bytes("dev")) || h == keccak256(bytes("local"))) return true;
         if (h == keccak256(bytes("prod"))) return false;
-        revert("DEPLOY_ENV is required and must be 'prod' or 'dev' - it selects the operator key");
+        revert("DEPLOY_ENV is required and must be 'prod', 'dev' or 'local' - it selects the operator key");
     }
 
     /// @dev The TransitExecutor PROXY. Not a Config constant: the address is only known after deployment, and
@@ -229,6 +241,11 @@ abstract contract BaseScript is Script {
     /// @dev Call BEFORE startBroadcast: a failure here must cost nothing and leave no on-chain trace.
     ///      Add a `_diff` line here whenever TransitForwarder gains an immutable — nothing else will notice.
     function _assertTransitImmutablesMatch(address liveImpl) internal {
+        _assertTransitImmutablesMatch(liveImpl, _executorProxy());
+    }
+
+    /// @dev Same guard with the executor proxy passed in, for scripts that take it as an argument.
+    function _assertTransitImmutablesMatch(address liveImpl, address exec) internal {
         // Sanity check, not a discriminator (see the contract-level note). A codeless address would report success
         // with empty returndata, hence the length check.
         require(liveImpl.code.length != 0, "no code at TransitForwarder impl");
@@ -239,8 +256,8 @@ abstract contract BaseScript is Script {
         _diff("usdc", address(live.usdc()), usdc);
         _diffMessenger(liveImpl);
         _diff("operator", live.operator(), operator);
-        // The only field compared against an env var rather than a Config constant — see _executorProxy.
-        _diff("executor", live.executor(), _executorProxy());
+        // The only field not compared against a Config constant — see _executorProxy.
+        _diff("executor", live.executor(), exec);
         _diff("LOCAL_DOMAIN", live.LOCAL_DOMAIN(), localDomain);
         _diff("ALLOWED_DESTINATION_DOMAIN", live.ALLOWED_DESTINATION_DOMAIN(), INJECTIVE_CCTP_DOMAIN);
         _settleDrift();

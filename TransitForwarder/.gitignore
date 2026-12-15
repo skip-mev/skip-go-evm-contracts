@@ -4,3 +4,6 @@ out/
 .env.testnet
 .env.mainnet
 broadcast/
+
+# forge gas snapshots (snapshotGasLastCall) - local measurements, not a committed baseline
+snapshots/

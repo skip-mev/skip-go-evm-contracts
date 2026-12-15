@@ -120,6 +120,19 @@
   },
   {
     "type": "function",
+    "name": "hookDataHash",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "bytes32",
+        "internalType": "bytes32"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
     "name": "initialize",
     "inputs": [
       {
@@ -134,6 +147,34 @@
       },
       {
         "name": "_mintRecipient",
+        "type": "bytes32",
+        "internalType": "bytes32"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "type": "function",
+    "name": "initializeWithHook",
+    "inputs": [
+      {
+        "name": "_sender",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "_destinationDomain",
+        "type": "uint32",
+        "internalType": "uint32"
+      },
+      {
+        "name": "_mintRecipient",
+        "type": "bytes32",
+        "internalType": "bytes32"
+      },
+      {
+        "name": "_hookDataHash",
         "type": "bytes32",
         "internalType": "bytes32"
       }
@@ -277,6 +318,39 @@
   },
   {
     "type": "function",
+    "name": "transferMintedWithHook",
+    "inputs": [
+      {
+        "name": "message",
+        "type": "bytes",
+        "internalType": "bytes"
+      },
+      {
+        "name": "minted",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "maxFee",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "minFinalityThreshold",
+        "type": "uint32",
+        "internalType": "uint32"
+      },
+      {
+        "name": "hookData",
+        "type": "bytes",
+        "internalType": "bytes"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "type": "function",
     "name": "usdc",
     "inputs": [],
     "outputs": [
@@ -396,6 +470,43 @@
     "anonymous": false
   },
   {
+    "type": "event",
+    "name": "TransitCompletedWithHook",
+    "inputs": [
+      {
+        "name": "sourceNonce",
+        "type": "bytes32",
+        "indexed": true,
+        "internalType": "bytes32"
+      },
+      {
+        "name": "minted",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      },
+      {
+        "name": "maxFee",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      },
+      {
+        "name": "minFinalityThreshold",
+        "type": "uint32",
+        "indexed": false,
+        "internalType": "uint32"
+      },
+      {
+        "name": "hookDataHash",
+        "type": "bytes32",
+        "indexed": false,
+        "internalType": "bytes32"
+      }
+    ],
+    "anonymous": false
+  },
+  {
     "type": "error",
     "name": "AmountMismatch",
     "inputs": []
@@ -407,7 +518,22 @@
   },
   {
     "type": "error",
+    "name": "EmptyHookData",
+    "inputs": []
+  },
+  {
+    "type": "error",
     "name": "EmptyMintRecipient",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "HookDataMismatch",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "HookRequired",
     "inputs": []
   },
   {
@@ -438,6 +564,11 @@
   {
     "type": "error",
     "name": "NotExecutor",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "NotHookForwarder",
     "inputs": []
   },
   {
@@ -494,6 +625,11 @@
   {
     "type": "error",
     "name": "ZeroAmount",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "ZeroHookDataHash",
     "inputs": []
   }
 ]

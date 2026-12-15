@@ -29,22 +29,23 @@ contract MockMessengerStub is ITokenMessenger {
         pure {}
 }
 
-/// @dev Bumped `version()` used to prove a beacon/UUPS upgrade actually swapped logic. It is 3 because the real
-///      TransitForwarder is now at 2 (the fee removal) — this must stay strictly ahead of it to keep proving that
+/// @dev Bumped `version()` used to prove a beacon/UUPS upgrade actually swapped logic. It is 4 because the real
+///      TransitForwarder is now at 3 (hook routes) — this must stay strictly ahead of it to keep proving that
 ///      the upgrade, and not the baseline, is what the deployed proxies observe.
-contract TransitForwarderV3 is TransitForwarder {
+contract TransitForwarderV4 is TransitForwarder {
     constructor(address u, address m, address o, address e, uint32 l, uint32 dst)
         TransitForwarder(u, m, o, e, l, dst)
     {}
 
     function version() external pure override returns (uint256) {
-        return 3;
+        return 4;
     }
 }
 
-contract TransitForwarderFactoryV2 is TransitForwarderFactory {
+/// @dev 3, not 2: the real factory is at 2 since hook routes, and this must stay ahead of it.
+contract TransitForwarderFactoryV3 is TransitForwarderFactory {
     function version() external pure override returns (uint256) {
-        return 2;
+        return 3;
     }
 }
 
@@ -83,9 +84,9 @@ contract TransitForwarderFactoryTest is Test {
         );
     }
 
-    function _newImpl() internal returns (TransitForwarderV3) {
+    function _newImpl() internal returns (TransitForwarderV4) {
         return
-            new TransitForwarderV3(address(usdc), address(messengerStub), operator, EXECUTOR, LOCAL_DOMAIN, DEST_DOMAIN);
+            new TransitForwarderV4(address(usdc), address(messengerStub), operator, EXECUTOR, LOCAL_DOMAIN, DEST_DOMAIN);
     }
 
     /// @dev Same executor (so upgradeForwarderImplementation accepts it), different allowed destination.
@@ -242,13 +243,13 @@ contract TransitForwarderFactoryTest is Test {
 
     function test_TF7_BeaconUpgradeKeepsAddressesSwapsLogic() public {
         address fwd = factory.createForwarder(routeSender, DEST_DOMAIN, mintRecipient);
-        assertEq(TransitForwarder(payable(fwd)).version(), 2);
+        assertEq(TransitForwarder(payable(fwd)).version(), 3);
 
         address beaconBefore = factory.beacon();
         factory.upgradeForwarderImplementation(address(_newImpl()));
 
         assertEq(factory.beacon(), beaconBefore, "beacon address must not change");
-        assertEq(TransitForwarder(payable(fwd)).version(), 3, "deployed forwarder must see new logic");
+        assertEq(TransitForwarder(payable(fwd)).version(), 4, "deployed forwarder must see new logic");
 
         // Route storage survives the logic swap.
         (address s, uint32 d, bytes32 r) = TransitForwarder(payable(fwd)).getRoute();
@@ -273,12 +274,12 @@ contract TransitForwarderFactoryTest is Test {
     function test_TF7b_ExecutorIsAdoptedAndFrozen() public {
         assertEq(factory.executor(), EXECUTOR, "adopted from the first implementation");
 
-        TransitForwarderV3 sameExecutor = new TransitForwarderV3(
+        TransitForwarderV4 sameExecutor = new TransitForwarderV4(
             address(usdc), address(messengerStub), operator, EXECUTOR, LOCAL_DOMAIN, DEST_DOMAIN
         );
         factory.upgradeForwarderImplementation(address(sameExecutor)); // must not revert
 
-        TransitForwarderV3 otherExecutor = new TransitForwarderV3(
+        TransitForwarderV4 otherExecutor = new TransitForwarderV4(
             address(usdc), address(messengerStub), operator, address(0xBADE8EC), LOCAL_DOMAIN, DEST_DOMAIN
         );
         vm.expectRevert(TransitForwarderFactory.ExecutorMismatch.selector);
@@ -292,9 +293,9 @@ contract TransitForwarderFactoryTest is Test {
         address beaconBefore = factory.beacon();
         bytes32 hashBefore = factory.beaconInitCodeHash();
 
-        factory.upgradeToAndCall(address(new TransitForwarderFactoryV2()), "");
+        factory.upgradeToAndCall(address(new TransitForwarderFactoryV3()), "");
 
-        assertEq(factory.version(), 2, "factory logic swapped");
+        assertEq(factory.version(), 3, "factory logic swapped");
         assertEq(factory.beacon(), beaconBefore, "beacon must survive the factory upgrade");
         assertEq(factory.beaconInitCodeHash(), hashBefore, "frozen initCodeHash must survive");
         assertEq(factory.getForwarderAddress(routeSender, DEST_DOMAIN, mintRecipient), fwd, "prediction must be stable");
@@ -314,7 +315,7 @@ contract TransitForwarderFactoryTest is Test {
         // Both deployments MUST happen before any vm.prank: a CREATE consumes the pending prank, which would leave
         // the upgrade call coming from the owner and passing.
         address newForwarderImpl = address(_newImpl());
-        address newFactoryImpl = address(new TransitForwarderFactoryV2());
+        address newFactoryImpl = address(new TransitForwarderFactoryV3());
 
         vm.prank(attacker);
         vm.expectRevert(abi.encodeWithSelector(OwnableUpgradeable.OwnableUnauthorizedAccount.selector, attacker));

@@ -12,6 +12,7 @@ import {BeaconProxy} from "openzeppelin-contracts/proxy/beacon/BeaconProxy.sol";
 import {ITransitForwarder} from "./interfaces/ITransitForwarder.sol";
 import {ITransitForwarderFactory} from "./interfaces/ITransitForwarderFactory.sol";
 import {TransitForwarder} from "./TransitForwarder.sol";
+import {TransitBurnParams} from "./libraries/TransitBurnParams.sol";
 
 /**
  * @title TransitForwarderFactory
@@ -31,7 +32,7 @@ import {TransitForwarder} from "./TransitForwarder.sol";
  *      the code; do not trim them.
  *
  *      Storage: OZ v5 parents use ERC-7201 namespaced storage (no sequential slots), so `beacon` is slot 0,
- *      `beaconInitCodeHash` slot 1, `__gap[48]` slots 2..49.
+ *      `beaconInitCodeHash` slot 1, `executor` slot 2, `__gap[47]` slots 3..49.
  */
 contract TransitForwarderFactory is
     Initializable,
@@ -68,6 +69,12 @@ contract TransitForwarderFactory is
     error AddressMismatch();
     /// @notice The implementation being installed answers to a different executor than this factory's forwarders.
     error ExecutorMismatch();
+    /// @notice The forwarder implementation (being installed, or on the beacon for a new hook route) predates v3.
+    error ForwarderVersionTooLow();
+
+    /// @dev Below v3 a forwarder has no initializeWithHook, and a hook forwarder has no HookRequired guard — so it
+    ///      could burn without its committed hookData.
+    uint256 private constant MIN_FORWARDER_VERSION = 3;
 
     constructor() {
         _disableInitializers();
@@ -88,8 +95,9 @@ contract TransitForwarderFactory is
         beaconInitCodeHash = keccak256(abi.encodePacked(type(BeaconProxy).creationCode, abi.encode(beacon, bytes(""))));
     }
 
+    /// @dev v2: hook routes added (the *WithHook trio). Additive — legacy salt, addresses and events unchanged.
     function version() external pure virtual returns (uint256) {
-        return 1;
+        return 2;
     }
 
     /// @dev Single definition of the CREATE2 salt preimage. The encoding MUST stay byte-identical across every call
@@ -100,6 +108,16 @@ contract TransitForwarderFactory is
     ///      factory address, never on the route tuple alone. See ITransitForwarderFactory's event note.
     function _salt(address sender, uint32 destinationDomain, bytes32 mintRecipient) private pure returns (bytes32) {
         return keccak256(abi.encode(sender, destinationDomain, mintRecipient));
+    }
+
+    /// @dev Hook-route salt. ⚠️ Same byte-identical rule as _salt. The 128-byte preimage cannot collide with the
+    ///      96-byte legacy one, so the legacy address space is untouched.
+    function _saltWithHook(address sender, uint32 destinationDomain, bytes32 mintRecipient, bytes32 hookDataHash)
+        private
+        pure
+        returns (bytes32)
+    {
+        return keccak256(abi.encode(sender, destinationDomain, mintRecipient, hookDataHash));
     }
 
     /// @dev Prediction only: salt from the preimage above, initCodeHash from the frozen cache, deployer =
@@ -144,7 +162,32 @@ contract TransitForwarderFactory is
         if (mintRecipient == bytes32(0)) revert EmptyMintRecipient();
 
         predicted = _predict(_salt(sender, destinationDomain, mintRecipient));
-        if (predicted.code.length != 0) return predicted; // already deployed → nothing left to warn about
+        _guardPredicted(predicted, destinationDomain);
+    }
+
+    /// @dev Hook-route _guardRoute: the same rules over the hook salt, plus a valid hash and — for a route not yet
+    ///      deployed — a v3+ beacon. That makes a factory installed ahead of its beacon fail closed instead of handing
+    ///      out addresses createForwarderWithHook cannot initialize.
+    function _guardRouteWithHook(address sender, uint32 destinationDomain, bytes32 mintRecipient, bytes32 hookDataHash)
+        private
+        view
+        returns (address predicted)
+    {
+        TransitBurnParams.checkHookDataHash(hookDataHash);
+        if (sender == address(0)) revert ZeroAddress();
+        if (mintRecipient == bytes32(0)) revert EmptyMintRecipient();
+
+        predicted = _predict(_saltWithHook(sender, destinationDomain, mintRecipient, hookDataHash));
+        if (predicted.code.length == 0) {
+            address impl = UpgradeableBeacon(beacon).implementation();
+            if (TransitForwarder(payable(impl)).version() < MIN_FORWARDER_VERSION) revert ForwarderVersionTooLow();
+        }
+        _guardPredicted(predicted, destinationDomain);
+    }
+
+    /// @dev Shared tail of both guards — see _guardRoute for why the early return is not an optimisation.
+    function _guardPredicted(address predicted, uint32 destinationDomain) private view {
+        if (predicted.code.length != 0) return; // already deployed → nothing left to warn about
 
         address impl = UpgradeableBeacon(beacon).implementation();
         if (destinationDomain != TransitForwarder(payable(impl)).ALLOWED_DESTINATION_DOMAIN()) {
@@ -199,6 +242,52 @@ contract TransitForwarderFactory is
     }
 
     /// @inheritdoc ITransitForwarderFactory
+    function getForwarderAddressWithHook(
+        address sender,
+        uint32 destinationDomain,
+        bytes32 mintRecipient,
+        bytes32 hookDataHash
+    ) external view returns (address predicted) {
+        predicted = _guardRouteWithHook(sender, destinationDomain, mintRecipient, hookDataHash);
+    }
+
+    /// @inheritdoc ITransitForwarderFactory
+    function isForwarderDeployedWithHook(
+        address sender,
+        uint32 destinationDomain,
+        bytes32 mintRecipient,
+        bytes32 hookDataHash
+    ) external view returns (bool) {
+        return _guardRouteWithHook(sender, destinationDomain, mintRecipient, hookDataHash).code.length != 0;
+    }
+
+    /// @inheritdoc ITransitForwarderFactory
+    /// @dev Mirrors createForwarder; only the salt, the initializer and the event differ.
+    function createForwarderWithHook(
+        address sender,
+        uint32 destinationDomain,
+        bytes32 mintRecipient,
+        bytes32 hookDataHash
+    ) external returns (address forwarder) {
+        address predicted = _guardRouteWithHook(sender, destinationDomain, mintRecipient, hookDataHash);
+        if (predicted.code.length != 0) revert ForwarderAlreadyDeployed(predicted);
+
+        bytes32 salt = _saltWithHook(sender, destinationDomain, mintRecipient, hookDataHash);
+
+        forwarder = address(new BeaconProxy{salt: salt}(beacon, ""));
+        if (forwarder != predicted) revert AddressMismatch();
+
+        Address.functionCall(
+            forwarder,
+            abi.encodeCall(
+                TransitForwarder.initializeWithHook, (sender, destinationDomain, mintRecipient, hookDataHash)
+            )
+        );
+
+        emit TransitForwarderDeployedWithHook(forwarder, sender, destinationDomain, mintRecipient, hookDataHash);
+    }
+
+    /// @inheritdoc ITransitForwarderFactory
     /// @notice Swap the beacon impl to upgrade all deployed TransitForwarders' logic (and immutables such as
     ///         operator) in bulk. Applies to forwarders deployed later too — the BeaconProxy initcode holds only the
     ///         beacon address, never the impl.
@@ -207,6 +296,9 @@ contract TransitForwarderFactory is
         // on this address, and it is also the destinationCaller of messages already burned on other chains — so an
         // impl bound elsewhere would silently strand every route and every in-flight message.
         if (TransitForwarder(payable(newImplementation)).executor() != executor) revert ExecutorMismatch();
+        if (TransitForwarder(payable(newImplementation)).version() < MIN_FORWARDER_VERSION) {
+            revert ForwarderVersionTooLow();
+        }
 
         // ⚠️ DELIBERATELY NOT CHECKED HERE: ALLOWED_DESTINATION_DOMAIN. Reviewers reach for the ExecutorMismatch
         //    pattern above once they notice _guardRoute derives from it — decided against, 2026-08-14.

@@ -37,6 +37,14 @@ interface ITransitForwarderFactory {
     event TransitForwarderDeployed(
         address indexed forwarder, address indexed sender, uint32 destinationDomain, bytes32 mintRecipient
     );
+    /// @dev Hook-route counterpart. Its parameter list differs, so topic0 differs from both deploy events above.
+    event TransitForwarderDeployedWithHook(
+        address indexed forwarder,
+        address indexed sender,
+        uint32 destinationDomain,
+        bytes32 mintRecipient,
+        bytes32 hookDataHash
+    );
     event ForwarderImplementationUpgraded(address indexed newImplementation);
 
     // ── Views ──
@@ -70,6 +78,33 @@ interface ITransitForwarderFactory {
     function createForwarder(address sender, uint32 destinationDomain, bytes32 mintRecipient)
         external
         returns (address forwarder);
+
+    // ── Hook route (v2) ──
+    // Same guards and fail-closed behaviour as the three functions above, plus ZeroHookDataHash / EmptyHookData
+    // (declared on ITransitForwarder) and, for a route not yet deployed, the factory's ForwarderVersionTooLow when
+    // the beacon is below forwarder v3. The salt is the 4-tuple (sender, destinationDomain, mintRecipient,
+    // hookDataHash), so the address commits to the hookData too.
+
+    function getForwarderAddressWithHook(
+        address sender,
+        uint32 destinationDomain,
+        bytes32 mintRecipient,
+        bytes32 hookDataHash
+    ) external view returns (address predicted);
+
+    function isForwarderDeployedWithHook(
+        address sender,
+        uint32 destinationDomain,
+        bytes32 mintRecipient,
+        bytes32 hookDataHash
+    ) external view returns (bool);
+
+    function createForwarderWithHook(
+        address sender,
+        uint32 destinationDomain,
+        bytes32 mintRecipient,
+        bytes32 hookDataHash
+    ) external returns (address forwarder);
 
     function upgradeForwarderImplementation(address newImplementation) external;
 

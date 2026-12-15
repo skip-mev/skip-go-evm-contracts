@@ -72,6 +72,12 @@ contract DevHarness is Harness {
     }
 }
 
+contract LocalHarness is DevHarness {
+    function _isLocalEnv() internal pure override returns (bool) {
+        return true;
+    }
+}
+
 /// @dev Exposes the env parser so the REQUIRED-ness can be tested without touching the process environment.
 contract EnvParseHarness is Harness {
     function parse(string memory e) external pure returns (bool) {
@@ -407,9 +413,10 @@ contract ScriptGuardsTest is Test {
     ///      the wrong key. Refusing is the only honest behaviour.
     function test_DeployEnvIsRequiredAndValidated() public {
         EnvParseHarness h = new EnvParseHarness();
-        bytes memory err = bytes("DEPLOY_ENV is required and must be 'prod' or 'dev' - it selects the operator key");
+        bytes memory err = bytes("DEPLOY_ENV is required and must be 'prod', 'dev' or 'local' - it selects the operator key");
 
         assertTrue(h.parse("dev"), "dev");
+        assertTrue(h.parse("local"), "local is dev-class");
         assertFalse(h.parse("prod"), "prod");
 
         vm.expectRevert(err);
@@ -442,6 +449,16 @@ contract ScriptGuardsTest is Test {
         assertEq(dev.messenger(), prod.messenger());
         assertEq(uint256(dev.localDomain()), uint256(prod.localDomain()));
         assertTrue(dev.isDev() && !prod.isDev());
+    }
+
+    function test_LocalEnvBindsLocalOperatorOnTestnetOnly() public {
+        vm.chainId(CHAIN_AVALANCHE_TESTNET);
+        assertEq(new LocalHarness().operator(), OPERATOR_LOCAL);
+        vm.chainId(CHAIN_POLYGON_TESTNET);
+        assertEq(new LocalHarness().operator(), OPERATOR_LOCAL);
+        vm.chainId(CHAIN_AVALANCHE);
+        vm.expectRevert(bytes("DEPLOY_ENV=local is testnet-only"));
+        new LocalHarness();
     }
 
     function test_UnsupportedChainRejected() public {

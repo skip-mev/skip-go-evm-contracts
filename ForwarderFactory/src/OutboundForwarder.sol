@@ -70,7 +70,7 @@ contract OutboundForwarder is IOutboundForwarder, Initializable {
     }
 
     function version() external pure virtual returns (uint256) {
-        return 1;
+        return 2;
     }
 
     /// @dev Shared by both transfer entry points: v2 validity checks + approval to the PaymentContract.
@@ -132,7 +132,9 @@ contract OutboundForwarder is IOutboundForwarder, Initializable {
 
     /// @notice Escape hatch — recover the entire `token` balance to sender.
     function recoverERC20(address token) external onlyOperator nonReentrant {
-        _recover(token, IERC20(token).balanceOf(address(this)));
+        uint256 bal = IERC20(token).balanceOf(address(this));
+        if (bal == 0) revert ZeroAmount();
+        _recover(token, bal);
     }
 
     /// @notice Partial recovery to sender. An amount exceeding the balance reverts inside safeTransfer.

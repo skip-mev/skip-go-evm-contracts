@@ -75,9 +75,12 @@ contract TransitForwarder is ITransitForwarder, Initializable {
     // only — measured, the packing alternatives land within ~20 gas of each other.
     bool private _reentrant;
     bytes32 public mintRecipient;
+    /// @notice keccak256 of the hookData this route committed to (in its CREATE2 salt). 0 = legacy route, which
+    ///         every forwarder created before v3 is — the slot was __gap and therefore zero.
+    bytes32 public hookDataHash;
 
-    // append-only: new variables go before __gap and shrink it (never prepend). 2 slots used above.
-    uint256[48] private __gap;
+    // append-only: new variables go before __gap and shrink it (never prepend). 3 slots used above.
+    uint256[47] private __gap;
 
     modifier nonReentrant() {
         if (_reentrant) revert Reentrancy();
@@ -131,6 +134,23 @@ contract TransitForwarder is ITransitForwarder, Initializable {
 
     /// @notice Called once by the factory right after deployment to inject the route identity values.
     function initialize(address _sender, uint32 _destinationDomain, bytes32 _mintRecipient) external initializer {
+        _initRoute(_sender, _destinationDomain, _mintRecipient);
+    }
+
+    /// @notice Hook-route initializer. Shares the `initializer` guard with `initialize`, so a forwarder is either a
+    ///         legacy route or a hook route, never both.
+    function initializeWithHook(
+        address _sender,
+        uint32 _destinationDomain,
+        bytes32 _mintRecipient,
+        bytes32 _hookDataHash
+    ) external initializer {
+        TransitBurnParams.checkHookDataHash(_hookDataHash);
+        _initRoute(_sender, _destinationDomain, _mintRecipient);
+        hookDataHash = _hookDataHash;
+    }
+
+    function _initRoute(address _sender, uint32 _destinationDomain, bytes32 _mintRecipient) private {
         if (_sender == address(0)) revert ZeroAddress();
         if (_mintRecipient == bytes32(0)) revert EmptyMintRecipient();
         // This deployment routes to exactly one destination (Injective). Anything else is a typo or a
@@ -154,8 +174,10 @@ contract TransitForwarder is ITransitForwarder, Initializable {
     /// @dev v2: the relayer fee was removed. `feeAmount` is gone from transferMinted and TransitCompleted, the
     ///      burn is dispatched to Circle's messenger directly, and the `paymentContract` immutable became
     ///      `messenger`. Any tooling that reads version() to pick a call shape must branch on this.
+    /// @dev v3: hook routes added (initializeWithHook, transferMintedWithHook, hookDataHash). Additive — the v2
+    ///      surface is unchanged, and legacy forwarders behave identically.
     function version() external pure virtual returns (uint256) {
-        return 2;
+        return 3;
     }
 
     /// @notice Re-burn the amount the executor just caused to be minted here, toward the fixed next hop.
@@ -171,6 +193,8 @@ contract TransitForwarder is ITransitForwarder, Initializable {
         uint32 minFinalityThreshold,
         bytes32 destinationCaller
     ) external onlyExecutor nonReentrant {
+        // A hook route burned without its hookData would land on Injective with nothing to route by.
+        if (hookDataHash != bytes32(0)) revert HookRequired();
         // Every other transit invariant is re-checked here because the executor is upgradeable; this one is the
         // reason the executor exists at all, so it gets the same treatment rather than being trusted upstream.
         if (destinationCaller == bytes32(0)) revert EmptyDestinationCaller();
@@ -192,6 +216,40 @@ contract TransitForwarder is ITransitForwarder, Initializable {
         );
 
         emit TransitCompleted(message._getNonce(), minted, maxFee, minFinalityThreshold, destinationCaller);
+    }
+
+    /// @notice Hook-route transit. The hookData must be the bytes this address committed to.
+    /// @dev destinationCaller is pinned to mintRecipient: the InboundForwarder calls receiveMessage itself, so any
+    ///      other value could never be minted. initialize* guarantees it is non-zero.
+    function transferMintedWithHook(
+        bytes calldata message,
+        uint256 minted,
+        uint256 maxFee,
+        uint32 minFinalityThreshold,
+        bytes calldata hookData
+    ) external onlyExecutor nonReentrant {
+        // Hook integrity first — re-checked here because the executor is upgradeable.
+        bytes32 h = hookDataHash;
+        if (h == bytes32(0)) revert NotHookForwarder();
+        if (keccak256(hookData) != h) revert HookDataMismatch();
+        TransitBurnParams.check(minFinalityThreshold);
+        _validateBinding(message, minted);
+        if (maxFee >= minted) revert InvalidMaxFee();
+
+        bytes32 recipient = mintRecipient;
+        usdc.forceApprove(address(messenger), minted);
+        messenger.depositForBurnWithHook(
+            minted,
+            destinationDomain,
+            recipient,
+            address(usdc),
+            recipient, // destinationCaller
+            maxFee,
+            minFinalityThreshold,
+            hookData
+        );
+
+        emit TransitCompletedWithHook(message._getNonce(), minted, maxFee, minFinalityThreshold, h);
     }
 
     /// @notice Return the just-minted funds to `sender`, skipping the onward burn entirely. The exit when the

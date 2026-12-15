@@ -31,4 +31,14 @@ library TransitBurnParams {
             revert ITransitForwarder.InvalidFinalityThreshold();
         }
     }
+
+    /// @dev keccak256("") — Circle rejects empty hookData, so a route committed to it could never transit.
+    bytes32 internal constant EMPTY_HOOK_DATA_HASH = keccak256("");
+
+    /// @dev A hook route's committed hash. One definition for the factory's guard and the forwarder's initializer,
+    ///      for the same drift reason as `check`.
+    function checkHookDataHash(bytes32 hookDataHash) internal pure {
+        if (hookDataHash == bytes32(0)) revert ITransitForwarder.ZeroHookDataHash();
+        if (hookDataHash == EMPTY_HOOK_DATA_HASH) revert ITransitForwarder.EmptyHookData();
+    }
 }
